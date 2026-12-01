@@ -103,9 +103,7 @@ jobs:
           "$digest  $base.zip" | Set-Content release/SHA256SUMS.txt -Encoding ascii
 
       - name: Upload Windows package
-        if: >-
-          github.ref_type != 'tag' &&
-          github.event.head_commit.message != 'Publish verified Windows release v2.6.1'
+        if: github.ref_type != 'tag'
         uses: actions/upload-artifact@v4
         with:
           name: BooruGet-${{ steps.version.outputs.value }}-win64
@@ -113,10 +111,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish new GitHub release
-        if: >-
-          github.ref_type == 'tag' ||
-          (github.event_name == 'push' && github.ref == 'refs/heads/master' &&
-           github.event.head_commit.message == 'Publish verified Windows release v2.6.1')
+        if: github.ref_type == 'tag'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -124,15 +119,6 @@ jobs:
         run: |
           $version = $env:BOORUGET_VERSION
           $tag = "v$version"
-          if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            $target = @('--verify-tag')
-          } else {
-            if ($tag -cne 'v2.6.1') { throw 'Unexpected first release version' }
-            $tagRefs = @(gh api "repos/$env:GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq '.[].ref')
-            if ($LASTEXITCODE -ne 0) { throw 'Could not list existing tags' }
-            if ($tagRefs -contains "refs/tags/$tag") { throw "Tag $tag already exists" }
-            $target = @('--target', $env:GITHUB_SHA)
-          }
           $existing = @(gh api "repos/$env:GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')
           if ($LASTEXITCODE -ne 0) { throw 'Could not list existing releases' }
           if ($existing -contains $tag) { throw "Release $tag already exists" }
@@ -152,7 +138,7 @@ jobs:
           if ($version.Contains('-')) { $options += '--prerelease' }
           $notes | Set-Content $notesFile -Encoding utf8
 
-          gh release create $tag @assets @target --draft --title "BooruGet $tag" --notes-file $notesFile @options
+          gh release create $tag @assets --verify-tag --draft --title "BooruGet $tag" --notes-file $notesFile @options
           if ($LASTEXITCODE -ne 0) { throw 'Could not create and upload the release draft' }
 
           $uploaded = gh release view $tag --json isDraft,assets | ConvertFrom-Json
