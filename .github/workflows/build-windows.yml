@@ -3,40 +3,171 @@ name: Build Windows EXE
 on:
   workflow_dispatch:
   push:
-    branches: [ main, master, "modernize/**" ]
-    tags: [ "v*" ]
+    branches: [main, master, "modernize/**"]
+    tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: booruget-windows-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   windows-build:
     runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           architecture: "x64"
-          cache: "pip"
+          cache: pip
 
-      - name: Build release
-        shell: powershell
-        run: .\build_windows.ps1
+      - name: Check release version
+        id: version
+        shell: pwsh
+        run: |
+          $version = python -c "from booruget import __version__; print(__version__)"
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
+            throw 'Invalid package version'
+          }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match BooruGet $version"
+          }
+          "value=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Build release and run unit tests
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          .\build_windows.ps1
+
+      - name: Verify the Windows archive
+        shell: pwsh
+        env:
+          BOORUGET_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          $version = $env:BOORUGET_VERSION
+          $base = "BooruGet-$version-win64"
+          $archive = "release/$base.zip"
+          $unpacked = Join-Path $env:RUNNER_TEMP $base
+          Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
+          $expected = @('BooruGet.exe', 'BooruGet-CLI.exe', 'README.md', 'CHANGELOG.md', 'NOTICE.md', 'booruget.ini.example')
+          $entries = @(Get-ChildItem -LiteralPath $unpacked -Force)
+          if (Compare-Object $expected $entries.Name) { throw 'Unexpected files in the release archive' }
+          foreach ($entry in $entries) {
+            if ($entry.PSIsContainer -or (Get-FileHash $entry.FullName).Hash -ne (Get-FileHash "release/$base/$($entry.Name)").Hash) {
+              throw "Packaged file differs: $($entry.Name)"
+            }
+            if ($entry.Extension -eq '.exe' -and $entry.VersionInfo.ProductVersion -cne $version) {
+              throw "Unexpected executable version: $($entry.Name)"
+            }
+          }
+
+          $cli = Join-Path $unpacked 'BooruGet-CLI.exe'
+          $reportedVersion = & $cli --version
+          if ($LASTEXITCODE -ne 0 -or $reportedVersion -cne "BooruGet $version") {
+            throw "Unexpected CLI result: $reportedVersion"
+          }
+
+          $exe = Join-Path $unpacked 'BooruGet.exe'
+          $app = Start-Process $exe -WorkingDirectory $unpacked -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(45)
+            do {
+              Start-Sleep -Milliseconds 500
+              $app.Refresh()
+              if ($app.HasExited) { throw "GUI exited during startup (code $($app.ExitCode))" }
+              $window = Get-Process -Name BooruGet -ErrorAction SilentlyContinue |
+                Where-Object { $_.Path -eq $exe -and $_.MainWindowTitle -eq "BooruGet $version" } |
+                Select-Object -First 1
+            } until ($window -or (Get-Date) -ge $deadline)
+            if (-not $window) { throw 'BooruGet window did not appear' }
+          } finally {
+            Get-Process -Name BooruGet -ErrorAction SilentlyContinue |
+              Where-Object { $_.Path -eq $exe -and $_.Id -ne $app.Id } |
+              Stop-Process -Force -ErrorAction SilentlyContinue
+            if (-not $app.HasExited) { $app.Kill(); $app.WaitForExit() }
+          }
+
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest  $base.zip" | Set-Content release/SHA256SUMS.txt -Encoding ascii
 
       - name: Upload Windows package
+        if: >-
+          github.ref_type != 'tag' &&
+          github.event.head_commit.message != 'Publish verified Windows release v2.6.1'
         uses: actions/upload-artifact@v4
         with:
-          name: BooruGet-2.6.1-win64
-          path: release/BooruGet-2.6.1-win64.zip
+          name: BooruGet-${{ steps.version.outputs.value }}-win64
+          path: release/BooruGet-${{ steps.version.outputs.value }}-win64.zip
           if-no-files-found: error
 
-      - name: Publish tagged GitHub release
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: powershell
+      - name: Publish new GitHub release
+        if: >-
+          github.ref_type == 'tag' ||
+          (github.event_name == 'push' && github.ref == 'refs/heads/master' &&
+           github.event.head_commit.message == 'Publish verified Windows release v2.6.1')
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" "release/BooruGet-2.6.1-win64.zip" --generate-notes --title "BooruGet ${{ github.ref_name }}"
+          BOORUGET_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          $version = $env:BOORUGET_VERSION
+          $tag = "v$version"
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $target = @('--verify-tag')
+          } else {
+            if ($tag -cne 'v2.6.1') { throw 'Unexpected first release version' }
+            $tagRefs = @(gh api "repos/$env:GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq '.[].ref')
+            if ($LASTEXITCODE -ne 0) { throw 'Could not list existing tags' }
+            if ($tagRefs -contains "refs/tags/$tag") { throw "Tag $tag already exists" }
+            $target = @('--target', $env:GITHUB_SHA)
+          }
+          $existing = @(gh api "repos/$env:GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')
+          if ($LASTEXITCODE -ne 0) { throw 'Could not list existing releases' }
+          if ($existing -contains $tag) { throw "Release $tag already exists" }
+          $assets = @("release/BooruGet-$version-win64.zip", "release/SHA256SUMS.txt")
+
+          $notesFile = Join-Path $env:RUNNER_TEMP 'BooruGet-release-notes.md'
+          $notes = @(
+            "Portable Windows x64 package. Extract the ZIP and open BooruGet.exe for the GUI, or run BooruGet-CLI.exe --help in a terminal."
+            ""
+            "SHA256SUMS.txt contains the package checksum."
+          )
+          $pattern = '(?ms)^## ' + [regex]::Escape($version) + '(?=\s|$)[^\r\n]*\r?\n(.*?)(?=^## |\z)'
+          $changes = [regex]::Match((Get-Content CHANGELOG.md -Raw), $pattern)
+          $options = @()
+          if ($changes.Success) { $notes += @("", "### Changes", "", $changes.Groups[1].Value.Trim()) }
+          else { $options += '--generate-notes' }
+          if ($version.Contains('-')) { $options += '--prerelease' }
+          $notes | Set-Content $notesFile -Encoding utf8
+
+          gh release create $tag @assets @target --draft --title "BooruGet $tag" --notes-file $notesFile @options
+          if ($LASTEXITCODE -ne 0) { throw 'Could not create and upload the release draft' }
+
+          $uploaded = gh release view $tag --json isDraft,assets | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or -not $uploaded.isDraft -or $uploaded.assets.Count -ne $assets.Count) {
+            throw 'Release draft assets could not be verified'
+          }
+          foreach ($asset in $assets) {
+            $file = Get-Item -LiteralPath $asset
+            $digest = 'sha256:' + (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $match = @($uploaded.assets | Where-Object {
+              $_.name -ceq $file.Name -and $_.size -eq $file.Length -and
+              $_.state -eq 'uploaded' -and $_.digest -ceq $digest
+            })
+            if ($match.Count -ne 1) { throw "Uploaded asset does not match $($file.Name)" }
+          }
+
+          gh release edit $tag --draft=false
+          if ($LASTEXITCODE -ne 0) { throw 'Could not publish the verified release draft' }
